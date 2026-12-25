@@ -1,12 +1,18 @@
 import 'server-only';
+import crypto from 'node:crypto';
 import { MongoClient, type Collection, type Db } from 'mongodb';
+import { bucketTimestamp } from '@/lib/crypto';
+import { getBallotDatabaseUri, getBallotDbName } from '@/lib/env';
 
 /**
  * Physically separate Secret Ballot document stored in DB 2 (MongoDB).
  * HARD PRIVACY INVARIANT: Never store ip, voterId, voterName, userAgent,
  * duplicateHash, or exact unbucketed timestamps in BallotDocument.
+ * Uses a random UUID v4 string `_id` instead of MongoDB ObjectId to avoid
+ * embedding a 1-second creation timestamp in `_id`.
  */
 export interface BallotDocument {
+  _id: string;
   roomSlug: string;
   choices: string[];
   writeInText?: string;
@@ -18,12 +24,42 @@ export interface BallotDocument {
  * Physically separate Anonymous Comment document stored in DB 2 (MongoDB).
  * HARD PRIVACY INVARIANT: Never store ip, voterId, voterName, userAgent,
  * duplicateHash, or exact unbucketed timestamps in AnonymousCommentDocument.
+ * Uses a random UUID v4 string `_id` instead of MongoDB ObjectId to avoid
+ * embedding a 1-second creation timestamp in `_id`.
  */
 export interface AnonymousCommentDocument {
+  _id: string;
   roomSlug: string;
   commentText: string;
   isApproved: boolean;
   bucketedAt: Date;
+}
+
+export function createBallotDocument(
+  input: Omit<BallotDocument, '_id' | 'bucketedAt'>,
+  now: Date = new Date()
+): BallotDocument {
+  return {
+    _id: crypto.randomUUID(),
+    roomSlug: input.roomSlug,
+    choices: input.choices,
+    ...(input.writeInText !== undefined ? { writeInText: input.writeInText } : {}),
+    receiptHash: input.receiptHash,
+    bucketedAt: bucketTimestamp(now),
+  };
+}
+
+export function createAnonymousCommentDocument(
+  input: Omit<AnonymousCommentDocument, '_id' | 'bucketedAt'>,
+  now: Date = new Date()
+): AnonymousCommentDocument {
+  return {
+    _id: crypto.randomUUID(),
+    roomSlug: input.roomSlug,
+    commentText: input.commentText,
+    isApproved: input.isApproved,
+    bucketedAt: bucketTimestamp(now),
+  };
 }
 
 declare global {
@@ -36,12 +72,7 @@ async function getBallotClient(): Promise<MongoClient> {
     return globalThis.__voteboxBallotClientPromise;
   }
 
-  const uri = process.env.BALLOT_DATABASE_URI;
-  if (!uri) {
-    throw new Error(
-      'BALLOT_DATABASE_URI is not configured. Set it before accessing DB 2.'
-    );
-  }
+  const uri = getBallotDatabaseUri();
 
   const client = new MongoClient(uri, {
     maxPoolSize: 10,
@@ -60,8 +91,7 @@ async function getBallotClient(): Promise<MongoClient> {
 
 export async function getBallotDb(): Promise<Db> {
   const client = await getBallotClient();
-  const dbName = process.env.BALLOT_DB_NAME || 'votebox_ballots';
-  return client.db(dbName);
+  return client.db(getBallotDbName());
 }
 
 export async function getBallotsCollection(): Promise<Collection<BallotDocument>> {

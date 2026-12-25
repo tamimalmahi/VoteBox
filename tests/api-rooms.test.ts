@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import {
   handleCreateRoom,
@@ -81,6 +81,8 @@ function createMockDeps(overrides?: Partial<CreateRoomDeps>) {
       remaining: 9,
       reset: Date.now() + 60_000,
     }),
+    getTrustedClientIp: () => '203.0.113.10',
+    validateServerEnv: () => undefined,
     generateSlug: () => {
       slugCounter += 1;
       return `room000${slugCounter}`;
@@ -265,9 +267,23 @@ test('GET /api/rooms/[slug]: returns public fields only and never exposes secret
       }
       return { rows: [{ total_votes: 12 }] };
     }) as unknown as GetRoomDeps['queryRegistry'],
+    checkRateLimit: async () => ({
+      success: true,
+      limit: 60,
+      remaining: 59,
+      reset: Date.now() + 60_000,
+    }),
+    getTrustedClientIp: () => '203.0.113.10',
+    validateServerEnv: () => undefined,
+    getCachedJson: async () => null,
+    setCachedJson: async () => undefined,
   };
 
-  const res = await handleGetRoom('cse-26-cr', deps);
+  const res = await handleGetRoom(
+    new Request('http://localhost:3000/api/rooms/cse-26-cr'),
+    'cse-26-cr',
+    deps
+  );
   assert.equal(res.status, 200);
   const body = (await res.json()) as { room: Record<string, unknown> };
 
@@ -288,13 +304,31 @@ test('GET /api/rooms/[slug]: rejects invalid/SQL-injection slugs with 400 and mi
       dbCalled = true;
       return { rows: [] };
     }) as unknown as GetRoomDeps['queryRegistry'],
+    checkRateLimit: async () => ({
+      success: true,
+      limit: 60,
+      remaining: 59,
+      reset: Date.now() + 60_000,
+    }),
+    getTrustedClientIp: () => '203.0.113.10',
+    validateServerEnv: () => undefined,
+    getCachedJson: async () => null,
+    setCachedJson: async () => undefined,
   };
 
-  const sqliRes = await handleGetRoom("cse-26-cr' OR '1'='1", deps);
+  const sqliRes = await handleGetRoom(
+    new Request('http://localhost:3000/api/rooms/invalid'),
+    "cse-26-cr' OR '1'='1",
+    deps
+  );
   assert.equal(sqliRes.status, 400);
   assert.equal(dbCalled, false);
 
-  const missingRes = await handleGetRoom('nonexistent-room', deps);
+  const missingRes = await handleGetRoom(
+    new Request('http://localhost:3000/api/rooms/nonexistent-room'),
+    'nonexistent-room',
+    deps
+  );
   assert.equal(missingRes.status, 404);
   assert.equal(dbCalled, true);
 });

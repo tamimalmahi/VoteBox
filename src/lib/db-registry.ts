@@ -1,19 +1,27 @@
 import 'server-only';
 import { Pool, type QueryResult, type QueryResultRow } from 'pg';
+import type { ConnectionOptions } from 'node:tls';
+import { getRegistryDatabaseCaCert, getRegistryDatabaseUrl } from '@/lib/env';
 
 declare global {
   var __voteboxRegistryPool: Pool | undefined;
 }
 
-function shouldUseSsl(connectionString: string): boolean {
-  if (connectionString.includes('sslmode=disable')) return false;
+export function getRegistrySslConfig(
+  connectionString: string,
+  caCert: string | undefined = getRegistryDatabaseCaCert()
+): ConnectionOptions | undefined {
+  if (connectionString.includes('sslmode=disable')) return undefined;
   if (
     connectionString.includes('localhost') ||
     connectionString.includes('127.0.0.1')
   ) {
-    return false;
+    return undefined;
   }
-  return true;
+  return {
+    rejectUnauthorized: true,
+    ...(caCert ? { ca: caCert } : {}),
+  };
 }
 
 /**
@@ -25,19 +33,14 @@ export function getRegistryPool(): Pool {
     return globalThis.__voteboxRegistryPool;
   }
 
-  const connectionString = process.env.REGISTRY_DATABASE_URL;
-  if (!connectionString) {
-    throw new Error(
-      'REGISTRY_DATABASE_URL is not configured. Set it before querying DB 1.'
-    );
-  }
+  const connectionString = getRegistryDatabaseUrl();
 
   const pool = new Pool({
     connectionString,
     max: 10,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
-    ssl: shouldUseSsl(connectionString) ? { rejectUnauthorized: false } : undefined,
+    ssl: getRegistrySslConfig(connectionString),
   });
 
   pool.on('error', (err) => {

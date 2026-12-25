@@ -1,5 +1,6 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
+import type { PoolClient } from 'pg';
 import { createRoomSchema } from '@/lib/validation';
 import {
   generateAdminToken,
@@ -8,15 +9,26 @@ import {
   hashAdminToken,
   hashPin,
 } from '@/lib/crypto';
+import { validateServerEnv } from '@/lib/env';
 import { getRegistryPool, queryRegistry } from '@/lib/db-registry';
-import { checkRateLimit } from '@/lib/redis';
+import {
+  cacheKeys,
+  checkRateLimit,
+  getCachedJson,
+  setCachedJson,
+} from '@/lib/redis';
+import { getTrustedClientIp } from '@/lib/request-ip';
 
 const MAX_SLUG_RETRIES = 5;
 const SLUG_REGEX = /^[a-z0-9-]{2,64}$/;
+const ROOM_META_CACHE_TTL_SECONDS = 60;
+const ROOM_LIVE_COUNT_CACHE_TTL_SECONDS = 5;
 
 export interface CreateRoomDeps {
   getRegistryPool: typeof getRegistryPool;
   checkRateLimit: typeof checkRateLimit;
+  getTrustedClientIp: typeof getTrustedClientIp;
+  validateServerEnv: typeof validateServerEnv;
   generateSlug: typeof generateSlug;
   generateRoomSalt: typeof generateRoomSalt;
   generateAdminToken: typeof generateAdminToken;
@@ -27,6 +39,8 @@ export interface CreateRoomDeps {
 const defaultCreateDeps: CreateRoomDeps = {
   getRegistryPool,
   checkRateLimit,
+  getTrustedClientIp,
+  validateServerEnv,
   generateSlug,
   generateRoomSalt,
   generateAdminToken,
@@ -36,10 +50,20 @@ const defaultCreateDeps: CreateRoomDeps = {
 
 export interface GetRoomDeps {
   queryRegistry: typeof queryRegistry;
+  checkRateLimit: typeof checkRateLimit;
+  getTrustedClientIp: typeof getTrustedClientIp;
+  validateServerEnv: typeof validateServerEnv;
+  getCachedJson: typeof getCachedJson;
+  setCachedJson: typeof setCachedJson;
 }
 
 const defaultGetDeps: GetRoomDeps = {
   queryRegistry,
+  checkRateLimit,
+  getTrustedClientIp,
+  validateServerEnv,
+  getCachedJson,
+  setCachedJson,
 };
 
 interface PublicRoomRow {
@@ -78,15 +102,35 @@ interface CountRow {
   total_votes: number;
 }
 
-function getClientIp(request: Request): string {
-  const forwarded = request.headers.get('x-forwarded-for');
-  if (forwarded) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first) return first;
-  }
-  const realIp = request.headers.get('x-real-ip')?.trim();
-  if (realIp) return realIp;
-  return 'unknown';
+interface CachedRoomMeta {
+  roomId: string;
+  slug: string;
+  title: string;
+  description: string;
+  showCreator: boolean;
+  creatorName: string | null;
+  votingMode: 'single' | 'multiple' | 'ranked';
+  maxChoices: number;
+  allowOther: boolean;
+  duplicateMode: 'strict' | 'soft';
+  requireName: boolean;
+  voterListVisibility: 'public' | 'voters_only' | 'hidden';
+  requiresPin: boolean;
+  allowEdit: boolean;
+  showLiveResults: boolean;
+  allowComments: boolean;
+  showLiveCount: boolean;
+  enableTurnstile: boolean;
+  status: 'open' | 'paused' | 'closed';
+  startsAt: Date | string | null;
+  endsAt: Date | string | null;
+  options: Array<{
+    id: string;
+    label: string;
+    description: string;
+    imageUrl: string | null;
+    sortOrder: number;
+  }>;
 }
 
 function isUniqueSlugViolation(err: unknown): boolean {
@@ -100,7 +144,15 @@ export async function handleCreateRoom(
   request: Request,
   deps: CreateRoomDeps = defaultCreateDeps
 ): Promise<Response> {
-  const clientIp = getClientIp(request);
+  deps.validateServerEnv();
+
+  const clientIp = deps.getTrustedClientIp(request);
+  if (!clientIp) {
+    return NextResponse.json(
+      { error: 'Unable to verify client network identity.' },
+      { status: 403 }
+    );
+  }
 
   const rl = await deps.checkRateLimit(clientIp, {
     prefix: 'vb:ratelimit:rooms:create',
@@ -152,9 +204,11 @@ export async function handleCreateRoom(
   const adminTokenHash = deps.hashAdminToken(adminToken);
 
   const pool = deps.getRegistryPool();
-  const client = await pool.connect();
+  let client: PoolClient | undefined;
 
   try {
+    client = await pool.connect();
+
     for (let attempt = 0; attempt < MAX_SLUG_RETRIES; attempt += 1) {
       const slug = deps.generateSlug(8);
 
@@ -275,104 +329,169 @@ export async function handleCreateRoom(
       { error: 'Could not allocate a unique room code. Please try again.' },
       { status: 503 }
     );
+  } catch {
+    console.error('[VoteBox] Failed to acquire registry database connection.');
+    return NextResponse.json(
+      { error: 'Failed to create voting room.' },
+      { status: 500 }
+    );
   } finally {
-    client.release();
+    client?.release();
   }
 }
 
 export async function handleGetRoom(
+  request: Request,
   slug: string,
   deps: GetRoomDeps = defaultGetDeps
 ): Promise<Response> {
+  deps.validateServerEnv();
+
   if (!slug || !SLUG_REGEX.test(slug)) {
     return NextResponse.json({ error: 'Invalid room slug.' }, { status: 400 });
   }
 
-  try {
-    const roomRes = await deps.queryRegistry<PublicRoomRow>(
-      `SELECT
-        id,
-        slug,
-        title,
-        description,
-        creator_name,
-        show_creator,
-        voting_mode,
-        max_choices,
-        allow_write_in,
-        protection_mode,
-        require_name,
-        voter_list_visibility,
-        (pin_hash IS NOT NULL) AS has_pin,
-        allow_edit_vote,
-        show_live_results,
-        allow_comments,
-        show_live_counter,
-        enable_turnstile,
-        status,
-        starts_at,
-        ends_at
-      FROM rooms
-      WHERE slug = $1
-      LIMIT 1`,
-      [slug]
-    );
-
-    const room = roomRes.rows[0];
-    if (!room) {
-      return NextResponse.json({ error: 'Voting room not found.' }, { status: 404 });
+  const clientIp = deps.getTrustedClientIp(request);
+  if (clientIp) {
+    const rl = await deps.checkRateLimit(clientIp, {
+      prefix: 'vb:ratelimit:rooms:get',
+      requests: 60,
+      window: '1 m',
+      failClosed: false,
+    });
+    if (!rl.success && !rl.unavailable) {
+      return NextResponse.json(
+        { error: 'Too many requests. Please wait a moment.' },
+        { status: 429 }
+      );
     }
+  }
 
-    const optionsRes = await deps.queryRegistry<RoomOptionRow>(
-      `SELECT id, label, description, image_url, sort_order
-       FROM room_options
-       WHERE room_id = $1
-       ORDER BY sort_order ASC`,
-      [room.id]
-    );
+  try {
+    const metaCacheKey = cacheKeys.roomMeta(slug);
+    let cachedMeta = await deps.getCachedJson<CachedRoomMeta>(metaCacheKey);
 
-    let voteCount: number | null = null;
-    if (room.show_live_counter) {
-      const countRes = await deps.queryRegistry<CountRow>(
-        `SELECT COUNT(*)::int AS total_votes
-         FROM voter_registry
-         WHERE room_id = $1`,
+    if (!cachedMeta) {
+      const roomRes = await deps.queryRegistry<PublicRoomRow>(
+        `SELECT
+          id,
+          slug,
+          title,
+          description,
+          creator_name,
+          show_creator,
+          voting_mode,
+          max_choices,
+          allow_write_in,
+          protection_mode,
+          require_name,
+          voter_list_visibility,
+          (pin_hash IS NOT NULL) AS has_pin,
+          allow_edit_vote,
+          show_live_results,
+          allow_comments,
+          show_live_counter,
+          enable_turnstile,
+          status,
+          starts_at,
+          ends_at
+        FROM rooms
+        WHERE slug = $1
+        LIMIT 1`,
+        [slug]
+      );
+
+      const room = roomRes.rows[0];
+      if (!room) {
+        return NextResponse.json({ error: 'Voting room not found.' }, { status: 404 });
+      }
+
+      const optionsRes = await deps.queryRegistry<RoomOptionRow>(
+        `SELECT id, label, description, image_url, sort_order
+         FROM room_options
+         WHERE room_id = $1
+         ORDER BY sort_order ASC`,
         [room.id]
       );
-      voteCount = countRes.rows[0]?.total_votes ?? 0;
+
+      cachedMeta = {
+        roomId: room.id,
+        slug: room.slug,
+        title: room.title,
+        description: room.description,
+        showCreator: room.show_creator,
+        creatorName: room.show_creator ? room.creator_name : null,
+        votingMode: room.voting_mode,
+        maxChoices: room.max_choices,
+        allowOther: room.allow_write_in,
+        duplicateMode: room.protection_mode,
+        requireName: room.require_name,
+        voterListVisibility: room.voter_list_visibility,
+        requiresPin: room.has_pin,
+        allowEdit: room.allow_edit_vote,
+        showLiveResults: room.show_live_results,
+        allowComments: room.allow_comments,
+        showLiveCount: room.show_live_counter,
+        enableTurnstile: room.enable_turnstile,
+        status: room.status,
+        startsAt: room.starts_at,
+        endsAt: room.ends_at,
+        options: optionsRes.rows.map((opt) => ({
+          id: opt.id,
+          label: opt.label,
+          description: opt.description,
+          imageUrl: opt.image_url,
+          sortOrder: opt.sort_order,
+        })),
+      };
+
+      await deps.setCachedJson(metaCacheKey, cachedMeta, ROOM_META_CACHE_TTL_SECONDS);
+    }
+
+    let voteCount: number | null = null;
+    if (cachedMeta.showLiveCount) {
+      const countCacheKey = cacheKeys.roomLiveCount(slug);
+      const cachedCount = await deps.getCachedJson<number>(countCacheKey);
+
+      if (typeof cachedCount === 'number') {
+        voteCount = cachedCount;
+      } else {
+        const countRes = await deps.queryRegistry<CountRow>(
+          `SELECT COUNT(*)::int AS total_votes
+           FROM voter_registry
+           WHERE room_id = $1`,
+          [cachedMeta.roomId]
+        );
+        voteCount = countRes.rows[0]?.total_votes ?? 0;
+        await deps.setCachedJson(countCacheKey, voteCount, ROOM_LIVE_COUNT_CACHE_TTL_SECONDS);
+      }
     }
 
     return NextResponse.json(
       {
         room: {
-          slug: room.slug,
-          title: room.title,
-          description: room.description,
-          showCreator: room.show_creator,
-          creatorName: room.show_creator ? room.creator_name : null,
-          votingMode: room.voting_mode,
-          maxChoices: room.max_choices,
-          allowOther: room.allow_write_in,
-          duplicateMode: room.protection_mode,
-          requireName: room.require_name,
-          voterListVisibility: room.voter_list_visibility,
-          requiresPin: room.has_pin,
-          allowEdit: room.allow_edit_vote,
-          showLiveResults: room.show_live_results,
-          allowComments: room.allow_comments,
-          showLiveCount: room.show_live_counter,
-          enableTurnstile: room.enable_turnstile,
-          status: room.status,
-          startsAt: room.starts_at,
-          endsAt: room.ends_at,
+          slug: cachedMeta.slug,
+          title: cachedMeta.title,
+          description: cachedMeta.description,
+          showCreator: cachedMeta.showCreator,
+          creatorName: cachedMeta.creatorName,
+          votingMode: cachedMeta.votingMode,
+          maxChoices: cachedMeta.maxChoices,
+          allowOther: cachedMeta.allowOther,
+          duplicateMode: cachedMeta.duplicateMode,
+          requireName: cachedMeta.requireName,
+          voterListVisibility: cachedMeta.voterListVisibility,
+          requiresPin: cachedMeta.requiresPin,
+          allowEdit: cachedMeta.allowEdit,
+          showLiveResults: cachedMeta.showLiveResults,
+          allowComments: cachedMeta.allowComments,
+          showLiveCount: cachedMeta.showLiveCount,
+          enableTurnstile: cachedMeta.enableTurnstile,
+          status: cachedMeta.status,
+          startsAt: cachedMeta.startsAt,
+          endsAt: cachedMeta.endsAt,
           voteCount,
-          options: optionsRes.rows.map((opt) => ({
-            id: opt.id,
-            label: opt.label,
-            description: opt.description,
-            imageUrl: opt.image_url,
-            sortOrder: opt.sort_order,
-          })),
+          options: cachedMeta.options,
         },
       },
       { status: 200 }

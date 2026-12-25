@@ -1,36 +1,79 @@
 import 'server-only';
 import { Redis } from '@upstash/redis';
 import { Ratelimit } from '@upstash/ratelimit';
+import { getRedisConfig } from '@/lib/env';
 
 let redisClient: Redis | null = null;
-let warnedMissingRedis = false;
 
 export function getRedisClient(): Redis | null {
   if (redisClient) return redisClient;
 
-  const url = process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
-
-  if (!url || !token) {
-    if (!warnedMissingRedis) {
-      warnedMissingRedis = true;
-      console.warn(
-        '[VoteBox] UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN not set; Redis caching and rate limiting are running in degraded fallback mode.'
-      );
-    }
+  const config = getRedisConfig();
+  if (!config) {
     return null;
   }
 
-  redisClient = new Redis({ url, token });
+  redisClient = new Redis({ url: config.url, token: config.token });
   return redisClient;
 }
 
+/**
+ * Cache key builders for public, non-secret room data only.
+ * NEVER store admin_token_hash, pin_hash, room_salt, voter identities, or ballots in Redis.
+ *
+ * Invalidation rules:
+ * - `roomMeta(slug)` (TTL 60s): Future admin mutations (PATCH /api/admin/[slug]) MUST delete this key.
+ * - `roomLiveCount(slug)` (TTL 5s): Phase 3 (POST /api/vote) MUST delete or update this key on vote.
+ */
 export const cacheKeys = {
   roomMeta: (slug: string) => `vb:room:${slug}:meta`,
   roomLiveCount: (slug: string) => `vb:room:${slug}:count`,
   roomResults: (slug: string) => `vb:room:${slug}:results`,
   roomVoterList: (slug: string) => `vb:room:${slug}:voters`,
 } as const;
+
+export async function getCachedJson<T>(key: string): Promise<T | null> {
+  const redis = getRedisClient();
+  if (!redis) return null;
+
+  try {
+    const value = await redis.get<T>(key);
+    return value ?? null;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown Redis error';
+    console.error('[VoteBox] Redis cache read failed:', message);
+    return null;
+  }
+}
+
+export async function setCachedJson(
+  key: string,
+  value: unknown,
+  ttlSeconds: number
+): Promise<void> {
+  const redis = getRedisClient();
+  if (!redis) return;
+
+  try {
+    await redis.set(key, value, { ex: ttlSeconds });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown Redis error';
+    console.error('[VoteBox] Redis cache write failed:', message);
+  }
+}
+
+export async function deleteCacheKeys(...keys: string[]): Promise<void> {
+  if (keys.length === 0) return;
+  const redis = getRedisClient();
+  if (!redis) return;
+
+  try {
+    await redis.del(...keys);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown Redis error';
+    console.error('[VoteBox] Redis cache invalidation failed:', message);
+  }
+}
 
 type WindowDuration = Parameters<typeof Ratelimit.slidingWindow>[1];
 

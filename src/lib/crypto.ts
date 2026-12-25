@@ -1,40 +1,17 @@
 import 'server-only';
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
+import { getHashPepper } from '@/lib/env';
 
 const scryptAsync = promisify(crypto.scrypt);
 
 const SLUG_ALPHABET = 'abcdefghijkmnpqrstuvwxyz23456789';
 const RECEIPT_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
-const MIN_PEPPER_LENGTH = 32;
 const PIN_SCRYPT_KEYLEN = 64;
 const PIN_SALT_HEX_REGEX = /^[a-fA-F0-9]{32}$/;
 const PIN_HASH_HEX_REGEX = /^[a-fA-F0-9]{128}$/;
-
-let warnedDevPepper = false;
-
-function getHashPepper(): string {
-  const pepper = process.env.HASH_PEPPER?.trim();
-  if (pepper && pepper.length >= MIN_PEPPER_LENGTH) {
-    return pepper;
-  }
-
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error(
-      `HASH_PEPPER must be configured with at least ${MIN_PEPPER_LENGTH} characters in production.`
-    );
-  }
-
-  if (!warnedDevPepper) {
-    warnedDevPepper = true;
-    console.warn(
-      '[VoteBox] HASH_PEPPER is missing or shorter than 32 characters; using development-only fallback.'
-    );
-  }
-
-  return pepper || 'votebox-dev-pepper-change-in-prod';
-}
+const ADMIN_HASH_HEX_REGEX = /^[a-fA-F0-9]{64}$/;
 
 function randomFromAlphabet(alphabet: string, length: number): string {
   const bytes = crypto.randomBytes(length);
@@ -70,7 +47,7 @@ export function hashAdminToken(token: string): string {
  * Constant-time verification of a plaintext admin token against its stored SHA-256 hex hash.
  */
 export function verifyAdminToken(token: string, storedHash: string): boolean {
-  if (!token || !storedHash) return false;
+  if (!token || !storedHash || !ADMIN_HASH_HEX_REGEX.test(storedHash)) return false;
   const candidateHex = hashAdminToken(token);
   const a = Buffer.from(candidateHex, 'hex');
   const b = Buffer.from(storedHash, 'hex');

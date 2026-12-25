@@ -1,9 +1,33 @@
 import { z } from 'zod';
+import { getAllowedMediaConfig } from '@/lib/env';
 
 const pinSchema = z
   .string()
   .trim()
   .regex(/^\d{4,6}$/, 'PIN must be 4 to 6 digits');
+
+export function isApprovedMediaImageUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+  if (parsed.port !== '') return false;
+
+  const hostname = parsed.hostname.toLowerCase();
+  const { cloudinaryCloudName, allowedHosts } = getAllowedMediaConfig();
+
+  if (hostname === 'res.cloudinary.com') {
+    if (!cloudinaryCloudName) return false;
+    return parsed.pathname.startsWith(`/${cloudinaryCloudName}/`);
+  }
+
+  return allowedHosts.includes(hostname);
+}
 
 export const roomOptionInputSchema = z.object({
   label: z.string().trim().min(1, 'Option label is required').max(120, 'Option label is too long'),
@@ -11,7 +35,10 @@ export const roomOptionInputSchema = z.object({
   imageUrl: z
     .string()
     .trim()
-    .url('Invalid image URL')
+    .refine(
+      (val) => val === '' || isApprovedMediaImageUrl(val),
+      'Image URL must be an HTTPS URL on an approved media CDN'
+    )
     .optional()
     .or(z.literal('')),
 });
@@ -110,10 +137,7 @@ export const adminActionSchema = z.discriminatedUnion('action', [
   }),
   z.object({
     action: z.literal('moderate_comment'),
-    commentId: z
-      .string()
-      .trim()
-      .regex(/^[a-fA-F0-9]{24}$/, 'Invalid comment ID'),
+    commentId: z.string().trim().uuid('Invalid comment ID'),
     approved: z.boolean(),
   }),
   z.object({

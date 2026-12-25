@@ -15,8 +15,8 @@ Place this file in the **root directory** of your project so Antigravity always 
 ## 2. Tech Stack (Free-Tier First)
 - **Framework:** Next.js (App Router) + TypeScript + Tailwind CSS
 - **Validation:** Zod (strict server-side schema validation on every API route)
-- **DB 1 (Registry & Rooms):** Supabase or Neon (PostgreSQL) via Prisma or Drizzle ORM
-- **DB 2 (Secret Ballot Box):** MongoDB Atlas (M0 free) OR a completely separate Neon PostgreSQL project
+- **DB 1 (Registry & Rooms):** Supabase or Neon (PostgreSQL) via `pg` (strictly parameterized SQL queries)
+- **DB 2 (Secret Ballot Box):** MongoDB Atlas (M0 free) via `mongodb` driver (physically separate database)
 - **Cache & Rate Limiting:** Upstash Redis (`@upstash/redis` + `@upstash/ratelimit`)
 - **Bot Protection:** Cloudflare Turnstile
 - **Media Storage:** Cloudinary or Cloudflare R2 (WebP re-encoded, isolated CDN domain)
@@ -57,12 +57,16 @@ votebox/
 │   │   ├── voting/                   # Option cards, timer, receipt card
 │   │   └── layout/                   # Header (EN|বাংলা, Theme), Footer, DeveloperCard
 │   └── lib/
+│       ├── env.ts                    # Centralized runtime env validation
 │       ├── db-registry.ts            # DB 1 connection (PostgreSQL)
-│       ├── db-ballot.ts              # DB 2 connection (MongoDB / Isolated PG)
+│       ├── db-ballot.ts              # DB 2 connection (MongoDB)
 │       ├── redis.ts                  # Upstash Redis cache + rate limiter
-│       ├── crypto.ts                 # SHA-256 salted hash, receipt & token gen
+│       ├── request-ip.ts             # Trusted proxy client IP extraction
+│       ├── crypto.ts                 # SHA-256 salted hash, scrypt PIN, receipt & token gen
+│       ├── validation.ts             # Zod schemas + media CDN URL guard
+│       ├── rooms-service.ts          # Room creation & metadata service
 │       ├── turnstile.ts              # Cloudflare Turnstile verification
-│       ├── upload-guard.ts           # Magic-byte check + Sharp WebP re-encode
+│       ├── upload-security.ts        # Magic-byte image validation (JPEG/PNG/WebP)
 │       └── i18n.ts                   # EN | বাংলা dictionary helper
 ```
 
@@ -72,22 +76,21 @@ votebox/
 
 ### DB 1 — Registry & Rooms (`src/lib/db-registry.ts`)
 Stores metadata and participation tracking ONLY. **NEVER store `option_id` or `choice_payload` here.**
-- `rooms`: `id`, `slug`, `title`, `description`, `creator_name`, `show_creator`, `voting_mode` (`single|multiple|ranked`), `max_choices`, `allow_other`, `duplicate_mode` (`strict|soft`), `require_name`, `voter_list_visibility` (`public|voters_only|hidden`), `pin_hash`, `allow_edit`, `show_live_results`, `allow_comments`, `show_live_count`, `salt`, `admin_token_hash`, `status` (`open|paused|closed`), `starts_at`, `ends_at`, `created_at`
-- `options`: `id`, `room_id`, `label`, `description`, `image_url`, `sort_order`
-- `voter_registry`: `id`, `room_id`, `voter_name` (nullable), `duplicate_hash` (SHA-256 of IP/device + `room.salt`), `voted_at` (bucketed to minute)
-- `security_logs`: `id`, `room_id`, `blocked_count` (count only, never store choices)
+- `rooms`: `id`, `slug`, `title`, `description`, `creator_name`, `show_creator`, `voting_mode` (`single|multiple|ranked`), `max_choices`, `allow_write_in`, `protection_mode` (`strict|soft`), `require_name`, `voter_list_visibility` (`public|voters_only|hidden`), `pin_hash`, `allow_edit_vote`, `show_live_results`, `allow_comments`, `show_live_counter`, `enable_turnstile`, `status` (`open|paused|closed`), `starts_at`, `ends_at`, `admin_token_hash`, `room_salt`, `blocked_attempts`, `created_at`
+- `room_options`: `id`, `room_id`, `label`, `description`, `image_url`, `sort_order`
+- `voter_registry`: `id`, `room_id`, `voter_name` (nullable), `duplicate_hash` (SHA-256 of `HASH_PEPPER:room_salt:ipOrDevice`), `registered_at` (5-minute bucketed via `bucketTimestamp()`)
 
 ### DB 2 — Secret Ballot Box (`src/lib/db-ballot.ts`)
 Physically separate database. **NEVER store `voter_id`, `voter_name`, `ip_address`, `user_agent`, or `duplicate_hash` here.**
-- `ballots`: `room_id`, `choice_payload` (option id(s) or rank array), `receipt_hash` (`#VB-XXXX-XXXX`), `bucketed_time` (rounded to nearest minute)
-- `anonymous_comments`: `room_id`, `comment_text`, `approved` (boolean), `created_at` (bucketed)
+- `ballots`: `_id` (UUID v4 string, never ObjectId), `roomSlug`, `choices` (option id(s) or rank array), `writeInText`, `receiptHash`, `bucketedAt` (5-minute bucketed via `bucketTimestamp()`)
+- `anonymous_comments`: `_id` (UUID v4 string, never ObjectId), `roomSlug`, `commentText`, `isApproved` (boolean), `bucketedAt` (5-minute bucketed via `bucketTimestamp()`)
 
 ---
 
 ## 5. Step-by-Step Build Order for Antigravity
 1. **Bootstrap:** Initialize Next.js App Router + TypeScript + Tailwind CSS + ESLint. Convert Stitch HTML screens from `design-reference/` into clean React components in `src/components/`.
-2. **Environment Variables:** Create `.env.example` with placeholders for `DATABASE_URL_REGISTRY`, `DATABASE_URL_BALLOT`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `TURNSTILE_SECRET_KEY`, `CLOUDINARY_*` (or R2 keys). Never commit real secrets.
-3. **Security Libs:** Build `crypto.ts`, `redis.ts`, `turnstile.ts`, and `upload-guard.ts` first.
+2. **Environment Variables:** Create `.env.example` with placeholders for `HASH_PEPPER`, `REGISTRY_DATABASE_URL`, `BALLOT_DATABASE_URI`, `BALLOT_DB_NAME`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `TURNSTILE_SECRET_KEY`, `CLOUDINARY_*` (and optional `MEDIA_ALLOWED_HOSTS` / `TRUSTED_PROXY_PLATFORM`). Never commit real secrets.
+3. **Security Libs:** Build `env.ts`, `crypto.ts`, `redis.ts`, `request-ip.ts`, `turnstile.ts`, and `upload-security.ts` first.
 4. **Core API Flow:**
    - `POST /api/rooms` → Validate with Zod, generate `slug`, random `salt`, and high-entropy `adminToken` (store only `sha256(adminToken)`). Return the plain `adminToken` **once**.
    - `POST /api/vote` → Check Upstash rate limit → Verify Turnstile token → Validate room status/PIN → Compute `duplicate_hash` using `room.salt` → Insert participation row into **DB 1** → Independently insert anonymous ballot + `receipt_hash` into **DB 2** → Increment live count in Redis → Return `receipt_hash`.
