@@ -1,0 +1,387 @@
+import 'server-only';
+import { NextResponse } from 'next/server';
+import { createRoomSchema } from '@/lib/validation';
+import {
+  generateAdminToken,
+  generateRoomSalt,
+  generateSlug,
+  hashAdminToken,
+  hashPin,
+} from '@/lib/crypto';
+import { getRegistryPool, queryRegistry } from '@/lib/db-registry';
+import { checkRateLimit } from '@/lib/redis';
+
+const MAX_SLUG_RETRIES = 5;
+const SLUG_REGEX = /^[a-z0-9-]{2,64}$/;
+
+export interface CreateRoomDeps {
+  getRegistryPool: typeof getRegistryPool;
+  checkRateLimit: typeof checkRateLimit;
+  generateSlug: typeof generateSlug;
+  generateRoomSalt: typeof generateRoomSalt;
+  generateAdminToken: typeof generateAdminToken;
+  hashAdminToken: typeof hashAdminToken;
+  hashPin: typeof hashPin;
+}
+
+const defaultCreateDeps: CreateRoomDeps = {
+  getRegistryPool,
+  checkRateLimit,
+  generateSlug,
+  generateRoomSalt,
+  generateAdminToken,
+  hashAdminToken,
+  hashPin,
+};
+
+export interface GetRoomDeps {
+  queryRegistry: typeof queryRegistry;
+}
+
+const defaultGetDeps: GetRoomDeps = {
+  queryRegistry,
+};
+
+interface PublicRoomRow {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  creator_name: string | null;
+  show_creator: boolean;
+  voting_mode: 'single' | 'multiple' | 'ranked';
+  max_choices: number;
+  allow_write_in: boolean;
+  protection_mode: 'strict' | 'soft';
+  require_name: boolean;
+  voter_list_visibility: 'public' | 'voters_only' | 'hidden';
+  has_pin: boolean;
+  allow_edit_vote: boolean;
+  show_live_results: boolean;
+  allow_comments: boolean;
+  show_live_counter: boolean;
+  enable_turnstile: boolean;
+  status: 'open' | 'paused' | 'closed';
+  starts_at: Date | null;
+  ends_at: Date | null;
+}
+
+interface RoomOptionRow {
+  id: string;
+  label: string;
+  description: string;
+  image_url: string | null;
+  sort_order: number;
+}
+
+interface CountRow {
+  total_votes: number;
+}
+
+function getClientIp(request: Request): string {
+  const forwarded = request.headers.get('x-forwarded-for');
+  if (forwarded) {
+    const first = forwarded.split(',')[0]?.trim();
+    if (first) return first;
+  }
+  const realIp = request.headers.get('x-real-ip')?.trim();
+  if (realIp) return realIp;
+  return 'unknown';
+}
+
+function isUniqueSlugViolation(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const pgErr = err as { code?: string; constraint?: string };
+  if (pgErr.code !== '23505') return false;
+  return !pgErr.constraint || pgErr.constraint.includes('slug');
+}
+
+export async function handleCreateRoom(
+  request: Request,
+  deps: CreateRoomDeps = defaultCreateDeps
+): Promise<Response> {
+  const clientIp = getClientIp(request);
+
+  const rl = await deps.checkRateLimit(clientIp, {
+    prefix: 'vb:ratelimit:rooms:create',
+    requests: 10,
+    window: '1 m',
+    failClosed: true,
+  });
+
+  if (!rl.success) {
+    if (rl.unavailable) {
+      return NextResponse.json(
+        { error: 'Service temporarily unavailable. Please try again shortly.' },
+        { status: 503 }
+      );
+    }
+    return NextResponse.json(
+      { error: 'Too many room creation requests. Please wait a moment.' },
+      { status: 429 }
+    );
+  }
+
+  let rawBody: unknown;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return NextResponse.json(
+      { error: 'Invalid JSON request body.' },
+      { status: 400 }
+    );
+  }
+
+  const parsed = createRoomSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return NextResponse.json(
+      {
+        error: 'Validation failed.',
+        details: parsed.error.flatten().fieldErrors,
+      },
+      { status: 400 }
+    );
+  }
+
+  const data = parsed.data;
+  const maxChoices = data.votingMode === 'multiple' ? (data.maxChoices ?? 2) : 1;
+  const creatorName = data.showCreator && data.creatorName ? data.creatorName : null;
+  const pinHash = data.requirePin && data.pin ? await deps.hashPin(data.pin) : null;
+  const roomSalt = deps.generateRoomSalt();
+  const adminToken = deps.generateAdminToken();
+  const adminTokenHash = deps.hashAdminToken(adminToken);
+
+  const pool = deps.getRegistryPool();
+  const client = await pool.connect();
+
+  try {
+    for (let attempt = 0; attempt < MAX_SLUG_RETRIES; attempt += 1) {
+      const slug = deps.generateSlug(8);
+
+      try {
+        await client.query('BEGIN');
+
+        const roomResult = await client.query<{
+          id: string;
+          slug: string;
+          title: string;
+          voting_mode: 'single' | 'multiple' | 'ranked';
+          status: 'open' | 'paused' | 'closed';
+          created_at: Date;
+        }>(
+          `INSERT INTO rooms (
+            slug,
+            title,
+            description,
+            creator_name,
+            show_creator,
+            voting_mode,
+            max_choices,
+            allow_write_in,
+            protection_mode,
+            require_name,
+            voter_list_visibility,
+            pin_hash,
+            allow_edit_vote,
+            show_live_results,
+            allow_comments,
+            show_live_counter,
+            enable_turnstile,
+            starts_at,
+            ends_at,
+            admin_token_hash,
+            room_salt
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+            $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+          )
+          RETURNING id, slug, title, voting_mode, status, created_at`,
+          [
+            slug,
+            data.title,
+            data.description,
+            creatorName,
+            data.showCreator,
+            data.votingMode,
+            maxChoices,
+            data.allowOther,
+            data.duplicateMode,
+            data.requireName,
+            data.voterListVisibility,
+            pinHash,
+            data.allowEdit,
+            data.showLiveResults,
+            data.allowComments,
+            data.showLiveCount,
+            data.enableTurnstile,
+            data.startsAt ? new Date(data.startsAt) : null,
+            data.endsAt ? new Date(data.endsAt) : null,
+            adminTokenHash,
+            roomSalt,
+          ]
+        );
+
+        const createdRoom = roomResult.rows[0];
+
+        for (let i = 0; i < data.options.length; i += 1) {
+          const opt = data.options[i];
+          await client.query(
+            `INSERT INTO room_options (room_id, label, description, image_url, sort_order)
+             VALUES ($1, $2, $3, $4, $5)`,
+            [createdRoom.id, opt.label, opt.description, opt.imageUrl || null, i]
+          );
+        }
+
+        await client.query('COMMIT');
+
+        return NextResponse.json(
+          {
+            slug: createdRoom.slug,
+            adminToken,
+            room: {
+              slug: createdRoom.slug,
+              title: createdRoom.title,
+              votingMode: createdRoom.voting_mode,
+              requiresPin: Boolean(pinHash),
+              status: createdRoom.status,
+              createdAt: createdRoom.created_at,
+            },
+          },
+          { status: 201 }
+        );
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+
+        if (isUniqueSlugViolation(err) && attempt < MAX_SLUG_RETRIES - 1) {
+          continue;
+        }
+
+        if (isUniqueSlugViolation(err)) {
+          return NextResponse.json(
+            { error: 'Could not allocate a unique room code. Please try again.' },
+            { status: 503 }
+          );
+        }
+
+        console.error('[VoteBox] Failed to create room.');
+        return NextResponse.json(
+          { error: 'Failed to create voting room.' },
+          { status: 500 }
+        );
+      }
+    }
+
+    return NextResponse.json(
+      { error: 'Could not allocate a unique room code. Please try again.' },
+      { status: 503 }
+    );
+  } finally {
+    client.release();
+  }
+}
+
+export async function handleGetRoom(
+  slug: string,
+  deps: GetRoomDeps = defaultGetDeps
+): Promise<Response> {
+  if (!slug || !SLUG_REGEX.test(slug)) {
+    return NextResponse.json({ error: 'Invalid room slug.' }, { status: 400 });
+  }
+
+  try {
+    const roomRes = await deps.queryRegistry<PublicRoomRow>(
+      `SELECT
+        id,
+        slug,
+        title,
+        description,
+        creator_name,
+        show_creator,
+        voting_mode,
+        max_choices,
+        allow_write_in,
+        protection_mode,
+        require_name,
+        voter_list_visibility,
+        (pin_hash IS NOT NULL) AS has_pin,
+        allow_edit_vote,
+        show_live_results,
+        allow_comments,
+        show_live_counter,
+        enable_turnstile,
+        status,
+        starts_at,
+        ends_at
+      FROM rooms
+      WHERE slug = $1
+      LIMIT 1`,
+      [slug]
+    );
+
+    const room = roomRes.rows[0];
+    if (!room) {
+      return NextResponse.json({ error: 'Voting room not found.' }, { status: 404 });
+    }
+
+    const optionsRes = await deps.queryRegistry<RoomOptionRow>(
+      `SELECT id, label, description, image_url, sort_order
+       FROM room_options
+       WHERE room_id = $1
+       ORDER BY sort_order ASC`,
+      [room.id]
+    );
+
+    let voteCount: number | null = null;
+    if (room.show_live_counter) {
+      const countRes = await deps.queryRegistry<CountRow>(
+        `SELECT COUNT(*)::int AS total_votes
+         FROM voter_registry
+         WHERE room_id = $1`,
+        [room.id]
+      );
+      voteCount = countRes.rows[0]?.total_votes ?? 0;
+    }
+
+    return NextResponse.json(
+      {
+        room: {
+          slug: room.slug,
+          title: room.title,
+          description: room.description,
+          showCreator: room.show_creator,
+          creatorName: room.show_creator ? room.creator_name : null,
+          votingMode: room.voting_mode,
+          maxChoices: room.max_choices,
+          allowOther: room.allow_write_in,
+          duplicateMode: room.protection_mode,
+          requireName: room.require_name,
+          voterListVisibility: room.voter_list_visibility,
+          requiresPin: room.has_pin,
+          allowEdit: room.allow_edit_vote,
+          showLiveResults: room.show_live_results,
+          allowComments: room.allow_comments,
+          showLiveCount: room.show_live_counter,
+          enableTurnstile: room.enable_turnstile,
+          status: room.status,
+          startsAt: room.starts_at,
+          endsAt: room.ends_at,
+          voteCount,
+          options: optionsRes.rows.map((opt) => ({
+            id: opt.id,
+            label: opt.label,
+            description: opt.description,
+            imageUrl: opt.image_url,
+            sortOrder: opt.sort_order,
+          })),
+        },
+      },
+      { status: 200 }
+    );
+  } catch {
+    console.error('[VoteBox] Failed to fetch room metadata.');
+    return NextResponse.json(
+      { error: 'Failed to load voting room.' },
+      { status: 500 }
+    );
+  }
+}
